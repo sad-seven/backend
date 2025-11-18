@@ -193,6 +193,8 @@ class Database {
           data_type TEXT,
           unit TEXT,
           ui_order INTEGER DEFAULT 100,
+          expression TEXT,
+          requires_post_aggregation BOOLEAN DEFAULT FALSE,
           created_at TIMESTAMPTZ NOT NULL DEFAULT now()
         )
       `);

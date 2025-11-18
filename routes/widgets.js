@@ -2,7 +2,7 @@ const express = require('express');
 const router = express.Router();
 const database = require('../config/database');
 const { protect } = require('../middleware/auth');
-const { buildExpressionCase } = require('../utils/expressionBuilder');
+const { buildExpressionCase, buildPostAggregationExpression, extractDependentVariables } = require('../utils/expressionBuilder');
 
 if (typeof protect !== 'function') {
   console.error('ERROR: protect middleware is not a function. Check ../middleware/auth.js export.');
@@ -556,7 +556,7 @@ router.get('/widget-data/:widgetId', protect, async (req, res) => {
 
     for (const s of dataSourceConfig.seriesConfig) {
       const mappingResult = await database.query(
-        `SELECT variable_name, variable_tag, unit, data_type, expression
+        `SELECT variable_name, variable_tag, unit, data_type, expression, requires_post_aggregation
          FROM device_data_mapping
          WHERE id = $1 AND device_type_id = $2`,
         [s.propertyId, dataSourceConfig.deviceTypeId]
@@ -572,14 +572,71 @@ router.get('/widget-data/:widgetId', protect, async (req, res) => {
       const variableName = mapping.variable_name;
       const unit = mapping.unit;
       const expression = mapping.expression;
+      const requiresPostAgg = mapping.requires_post_aggregation;
 
-      console.log(`[WIDGET DATA] Loading series: ${variableName}, tag: ${variableTag}, unit: ${unit}`);
+      console.log(`[WIDGET DATA] Loading series: ${variableName}, tag: ${variableTag}, unit: ${unit}, postAgg: ${requiresPostAgg}`);
 
       const paramIndex = hasFilter ? 5 : 4;
       const hasExpression = expression && expression.trim();
       let seriesQuery;
 
-      if (hasExpression) {
+      if (hasExpression && requiresPostAgg && hierarchyId) {
+        console.log(`[WIDGET DATA] Using post-aggregation for ${variableName} with hierarchy filter`);
+
+        const dependentVars = extractDependentVariables(expression);
+        const selectFields = dependentVars
+          .map(v => `AVG((dd.data->>'${v}')::numeric) AS ${v}`)
+          .join(',\n        ');
+
+        seriesQuery = `
+          ${deviceFilterJoin}
+          WITH device_data_minute AS (
+            SELECT
+              dd.serial_number as device_id,
+              date_trunc('minute', dd.created_at) AS minute,
+              ${selectFields}
+            FROM device_data dd
+            INNER JOIN device d ON dd.device_id = d.id
+            WHERE d.company_id = $1
+              AND d.device_type_id = $2
+              ${deviceFilterWhere}
+              ${timeFilter}
+            GROUP BY dd.serial_number, date_trunc('minute', dd.created_at)
+          ),
+          summed AS (
+            SELECT
+              minute,
+              ${dependentVars.map(v => `SUM(${v}) AS ${v}`).join(',\n              ')}
+            FROM device_data_minute
+            GROUP BY minute
+          )
+          SELECT
+            minute as timestamp,
+            NULL as serial_number,
+            (${buildPostAggregationExpression(expression)}) as value
+          FROM summed
+          ORDER BY minute ASC
+          LIMIT $3
+        `;
+
+        const seriesParams = hasFilter
+          ? [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), parseInt(hierarchyId || deviceId)]
+          : [companyId, dataSourceConfig.deviceTypeId, parseInt(limit)];
+
+        const seriesResult = await database.query(seriesQuery, seriesParams);
+        console.log(`[WIDGET DATA] Series ${variableName} returned ${seriesResult.rows.length} aggregated data points`);
+
+        seriesData[variableName] = {
+          data: seriesResult.rows.map(row => ({
+            timestamp: row.timestamp,
+            serialNumber: row.serial_number || 'aggregated',
+            value: parseFloat(row.value) || 0
+          })),
+          unit: unit || '',
+          propertyName: variableName,
+          isAggregated: true
+        };
+      } else if (hasExpression) {
         const sqlExpression = buildExpressionCase(expression, 'dd.data');
         seriesQuery = `
           ${deviceFilterJoin}
@@ -596,6 +653,23 @@ router.get('/widget-data/:widgetId', protect, async (req, res) => {
           ORDER BY dd.created_at ASC
           LIMIT $3
         `;
+
+        const seriesParams = hasFilter
+          ? [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), parseInt(hierarchyId || deviceId)]
+          : [companyId, dataSourceConfig.deviceTypeId, parseInt(limit)];
+
+        const seriesResult = await database.query(seriesQuery, seriesParams);
+        console.log(`[WIDGET DATA] Series ${variableName} returned ${seriesResult.rows.length} data points`);
+
+        seriesData[variableName] = {
+          data: seriesResult.rows.map(row => ({
+            timestamp: row.timestamp,
+            serialNumber: row.serial_number,
+            value: parseFloat(row.value) || 0
+          })),
+          unit: unit || '',
+          propertyName: variableName
+        };
       } else {
         seriesQuery = `
           ${deviceFilterJoin}
@@ -613,29 +687,24 @@ router.get('/widget-data/:widgetId', protect, async (req, res) => {
           ORDER BY dd.created_at ASC
           LIMIT $3
         `;
+
+        const seriesParams = hasFilter
+          ? [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), parseInt(hierarchyId || deviceId), variableTag]
+          : [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), variableTag];
+
+        const seriesResult = await database.query(seriesQuery, seriesParams);
+        console.log(`[WIDGET DATA] Series ${variableName} returned ${seriesResult.rows.length} data points`);
+
+        seriesData[variableName] = {
+          data: seriesResult.rows.map(row => ({
+            timestamp: row.timestamp,
+            serialNumber: row.serial_number,
+            value: parseFloat(row.value) || 0
+          })),
+          unit: unit || '',
+          propertyName: variableName
+        };
       }
-
-      const seriesParams = hasExpression
-        ? (hasFilter
-            ? [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), parseInt(hierarchyId || deviceId)]
-            : [companyId, dataSourceConfig.deviceTypeId, parseInt(limit)])
-        : (hasFilter
-            ? [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), parseInt(hierarchyId || deviceId), variableTag]
-            : [companyId, dataSourceConfig.deviceTypeId, parseInt(limit), variableTag]);
-
-      const seriesResult = await database.query(seriesQuery, seriesParams);
-
-      console.log(`[WIDGET DATA] Series ${variableName} returned ${seriesResult.rows.length} data points`);
-
-      seriesData[variableName] = {
-        data: seriesResult.rows.map(row => ({
-          timestamp: row.timestamp,
-          serialNumber: row.serial_number,
-          value: parseFloat(row.value) || 0
-        })),
-        unit: unit || '',
-        propertyName: variableName
-      };
     }
 
     console.log(`[WIDGET DATA] Returning data with ${Object.keys(seriesData).length} series`);
@@ -694,7 +763,7 @@ router.get('/widget-data/:widgetId/latest', protect, async (req, res) => {
     const seriesData = {};
     for (const s of dataSourceConfig.seriesConfig) {
       const mappingResult = await database.query(
-        `SELECT variable_name, variable_tag, unit, expression
+        `SELECT variable_name, variable_tag, unit, expression, requires_post_aggregation
          FROM device_data_mapping
          WHERE id = $1 AND device_type_id = $2`,
         [s.propertyId, dataSourceConfig.deviceTypeId]
@@ -710,11 +779,51 @@ router.get('/widget-data/:widgetId/latest', protect, async (req, res) => {
       const variableName = mapping.variable_name;
       const unit = mapping.unit;
       const expression = mapping.expression;
+      const requiresPostAgg = mapping.requires_post_aggregation;
 
       const hasExpression = expression && expression.trim();
       let query;
 
-      if (hasExpression) {
+      if (hasExpression && requiresPostAgg) {
+        const dependentVars = extractDependentVariables(expression);
+        const selectFields = dependentVars
+          .map(v => `(dl.data->>'${v}')::numeric AS ${v}`)
+          .join(',\n        ');
+
+        query = `
+          WITH latest_data AS (
+            SELECT
+              ${selectFields},
+              dl.updated_at as timestamp,
+              dl.serial_number,
+              d.metadata->>'location' as location,
+              dt.type_name as device_type
+            FROM device_latest dl
+            INNER JOIN device d ON dl.device_id = d.id
+            INNER JOIN device_type dt ON d.device_type_id = dt.id
+            WHERE d.company_id = $1
+              AND d.device_type_id = $2
+          ),
+          summed AS (
+            SELECT
+              ${dependentVars.map(v => `COALESCE(SUM(${v}), 0) AS ${v}`).join(',\n              ')},
+              timestamp,
+              serial_number,
+              location,
+              device_type
+            FROM latest_data
+            GROUP BY timestamp, serial_number, location, device_type
+          )
+          SELECT
+            timestamp,
+            serial_number,
+            (${buildPostAggregationExpression(expression)})::text as value,
+            location,
+            device_type
+          FROM summed
+          ORDER BY timestamp DESC
+        `;
+      } else if (hasExpression) {
         const sqlExpression = buildExpressionCase(expression, 'dl.data');
         query = `
           SELECT
@@ -762,15 +871,20 @@ router.get('/widget-data/:widgetId/latest', protect, async (req, res) => {
 
       let aggregatedValue = null;
       if (formattedData.length > 0) {
-        const sum = formattedData.reduce((acc, item) => acc + item.value, 0);
-        aggregatedValue = sum / formattedData.length;
+        if (requiresPostAgg && hasExpression) {
+          aggregatedValue = parseFloat(formattedData[0].value) || 0;
+        } else {
+          const sum = formattedData.reduce((acc, item) => acc + item.value, 0);
+          aggregatedValue = sum / formattedData.length;
+        }
       }
 
       seriesData[variableName] = {
         latest: formattedData,
         aggregatedValue,
         count: formattedData.length,
-        unit
+        unit,
+        isAggregated: requiresPostAgg && hasExpression
       };
     }
 
